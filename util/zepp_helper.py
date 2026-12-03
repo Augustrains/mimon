@@ -161,51 +161,47 @@ def grant_app_token(login_token: str) -> (str | None, str | None):
 
 
 # 获取用户信息 主要用于检查app_token是否有效
-def check_app_token(app_token, userid) -> (bool, str | None):
+def fetch_bound_devices(app_token, userid):
+    """返回设备列表和登录有效性；None 表示网络/响应不确定，不能据此重新登录。"""
     if not app_token or not userid:
-        return False, "缺少当前账号的登录信息"
-    url = "https://api-mifit-cn3.zepp.com/huami.health.getUserInfo.json"
-
+        return None, False
+    url = f"https://api-mifit-cn.huami.com/users/{userid}/devices"
     params = {
-        "r": "00b7912b-790a-4552-81b1-3742f9dd1e76",
         "userid": str(userid),
-        "appid": "428135909242707968",
-        "channel": "Normal",
-        "country": "CN",
-        "cv": "50818_6.14.0",
-        "device": "android_31",
+        "enableMultiDevice": "true",
+        "enableMultiDeviceOnMultiType": "true",
         "device_type": "android_phone",
-        "lang": "zh_CN",
-        "timezone": "Asia/Shanghai",
-        "v": "2.0"
-    }
-
-    headers = {
-        "User-Agent": "MiFit6.14.0 (M2007J1SC; Android 12; Density/2.75)",
-        "Accept-Encoding": "gzip",
-        "hm-privacy-diagnostics": "false",
-        "country": "CN",
-        "appplatform": "android_phone",
-        "hm-privacy-ceip": "true",
-        "x-request-id": str(uuid.uuid4()),
-        "timezone": "Asia/Shanghai",
-        "channel": "Normal",
-        "cv": "50818_6.14.0",
-        "appname": "com.xiaomi.hm.health",
         "v": "2.0",
-        "apptoken": app_token,
-        "lang": "zh_CN",
-        "clientid": "428135909242707968"
+        "country": "CN",
+        "timezone": "Asia/Shanghai"
     }
-    response = requests.get(url, params=params, headers=headers, timeout=15)
-    if response.status_code != 200:
-        return False, "请求异常：%d" % response.status_code
-    response = response.json()
-    message = response["message"]
-    if message == "success":
+    headers = {
+        "apptoken": app_token,
+        "User-Agent": "MiFit6.14.0 (M2007J1SC; Android 12; Density/2.75)"
+    }
+    for attempt in range(3):
+        try:
+            response = requests.get(url, params=params, headers=headers, timeout=15)
+            if response.status_code in (401, 403):
+                return None, False
+            if response.status_code == 200:
+                items = response.json().get("items")
+                if isinstance(items, list):
+                    return items, True
+        except (requests.RequestException, ValueError, TypeError, AttributeError):
+            pass
+        if attempt < 2:
+            time.sleep(2)
+    return None, None
+
+
+def check_app_token(app_token, userid):
+    _, valid = fetch_bound_devices(app_token, userid)
+    if valid is True:
         return True, None
-    else:
-        return False, message
+    if valid is False:
+        return False, "当前登录凭据未通过验证"
+    return None, "无法连接设备接口核验登录状态，未重新登录或提交步数"
 
 
 def renew_login_token(login_token) -> (str | None, str | None):
@@ -244,43 +240,22 @@ def renew_login_token(login_token) -> (str | None, str | None):
 
 # 查询用户在华米云端绑定的手环/手表设备ID
 def get_user_device_id(app_token, userid) -> str | None:
-    if not app_token or not userid:
+    items, valid = fetch_bound_devices(app_token, userid)
+    if valid is not True:
+        print("查询绑定设备失败：登录或网络状态未确认")
         return None
-    url = f"https://api-mifit-cn.huami.com/users/{userid}/devices"
-    params = {
-        "userid": str(userid),
-        "enableMultiDevice": "true",
-        "enableMultiDeviceOnMultiType": "true",
-        "device_type": "android_phone",
-        "v": "2.0",
-        "country": "CN",
-        "timezone": "Asia/Shanghai"
+    # activeStatus=0 不代表解绑，以 bindingStatus 为准。
+    candidates = {
+        normalize_device_id(item.get("deviceId"))
+        for item in items
+        if isinstance(item, dict)
+        and str(item.get("deviceType")) == "0"
+        and str(item.get("bindingStatus")) == "1"
     }
-    headers = {
-        "apptoken": app_token,
-        "User-Agent": "MiFit6.14.0 (M2007J1SC; Android 12; Density/2.75)"
-    }
-    try:
-        response = requests.get(url, params=params, headers=headers, timeout=15)
-        if response.status_code != 200:
-            print(f"查询绑定设备失败：HTTP {response.status_code}")
-            return None
-        items = response.json().get("items", [])
-        # activeStatus=0 不代表解绑，以 bindingStatus 为准。
-        candidates = {
-            normalize_device_id(item.get("deviceId"))
-            for item in items
-            if isinstance(item, dict)
-            and str(item.get("deviceType")) == "0"
-            and str(item.get("bindingStatus")) == "1"
-        }
-        candidates.discard(None)
-        if len(candidates) == 1:
-            return candidates.pop()
-        print("未找到唯一的已绑定手环/手表设备，停止提交")
-    except (requests.RequestException, ValueError, TypeError, AttributeError):
-        # 请求异常可能带账号等信息，公共日志只输出错误类别。
-        print("查询绑定设备失败：网络或响应异常")
+    candidates.discard(None)
+    if len(candidates) == 1:
+        return candidates.pop()
+    print("未找到唯一的已绑定手环/手表设备，停止提交")
     return None
 
 

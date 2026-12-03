@@ -132,6 +132,9 @@ class MiMotionRunner:
                 self.device_id = str(uuid.uuid4())
                 user_token_info["device_id"] = self.device_id
             ok, msg = zeppHelper.check_app_token(app_token, self.user_id)
+            if ok is None:
+                self.log_str += msg + "\n"
+                return None
             if ok:
                 self.log_str += "使用加密保存的app_token\n"
                 return app_token

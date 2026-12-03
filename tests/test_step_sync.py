@@ -53,7 +53,8 @@ class StepSyncTests(unittest.TestCase):
 
     @patch.object(helper.requests, "post")
     @patch.object(helper.requests, "get")
-    def test_lookup_500_does_not_submit_even_with_cached_device(self, get, post):
+    @patch.object(helper.time, "sleep")
+    def test_lookup_500_does_not_submit_even_with_cached_device(self, sleep, get, post):
         get.return_value = response({"message": "error"}, status=500)
         runner = main.MiMotionRunner("test@example.invalid", "not-a-password")
         runner.user_id = "test-user"
@@ -159,9 +160,28 @@ class StepSyncTests(unittest.TestCase):
 
     @patch.object(helper.requests, "get")
     def test_token_check_queries_current_account(self, get):
-        get.return_value = response({"message": "success"})
+        get.return_value = response({"items": []})
         self.assertTrue(helper.check_app_token("test-token", "current-test-user")[0])
         self.assertEqual(get.call_args.kwargs["params"]["userid"], "current-test-user")
+
+    @patch.object(helper.time, "sleep")
+    @patch.object(helper.requests, "post")
+    @patch.object(helper.requests, "get", side_effect=helper.requests.ReadTimeout())
+    def test_network_timeout_does_not_refresh_tokens_or_submit(self, get, post, sleep):
+        runner = main.MiMotionRunner("test@example.invalid", "not-a-password")
+        main.user_tokens[runner.user] = {"app_token": "test-token", "user_id": "test-user"}
+        with patch.object(helper, "grant_app_token") as refresh, patch.object(helper, "login_access_token") as login:
+            self.assertIsNone(runner.login())
+        refresh.assert_not_called()
+        login.assert_not_called()
+        post.assert_not_called()
+        self.assertEqual(get.call_count, 3)
+
+    @patch.object(helper.requests, "get")
+    def test_expired_login_is_distinct_from_network_failure(self, get):
+        get.return_value = response({}, status=401)
+        self.assertIs(helper.check_app_token("test-token", "test-user")[0], False)
+
 
 
 if __name__ == "__main__":
