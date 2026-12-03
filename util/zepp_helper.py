@@ -1,3 +1,4 @@
+import base64
 import json
 import re
 import time
@@ -160,12 +161,14 @@ def grant_app_token(login_token: str) -> (str | None, str | None):
 
 
 # 获取用户信息 主要用于检查app_token是否有效
-def check_app_token(app_token) -> (bool, str | None):
+def check_app_token(app_token, userid) -> (bool, str | None):
+    if not app_token or not userid:
+        return False, "缺少当前账号的登录信息"
     url = "https://api-mifit-cn3.zepp.com/huami.health.getUserInfo.json"
 
     params = {
         "r": "00b7912b-790a-4552-81b1-3742f9dd1e76",
-        "userid": "1188760659",
+        "userid": str(userid),
         "appid": "428135909242707968",
         "channel": "Normal",
         "country": "CN",
@@ -194,7 +197,7 @@ def check_app_token(app_token) -> (bool, str | None):
         "lang": "zh_CN",
         "clientid": "428135909242707968"
     }
-    response = requests.get(url, params=params, headers=headers)
+    response = requests.get(url, params=params, headers=headers, timeout=15)
     if response.status_code != 200:
         return False, "请求异常：%d" % response.status_code
     response = response.json()
@@ -241,34 +244,97 @@ def renew_login_token(login_token) -> (str | None, str | None):
 
 # 查询用户在华米云端绑定的手环/手表设备ID
 def get_user_device_id(app_token, userid) -> str | None:
-    url = f"https://api-mifit-cn.huami.com/v1/device/binds.json?userid={userid}"
+    if not app_token or not userid:
+        return None
+    url = f"https://api-mifit-cn.huami.com/users/{userid}/devices"
+    params = {
+        "userid": str(userid),
+        "enableMultiDevice": "true",
+        "enableMultiDeviceOnMultiType": "true",
+        "device_type": "android_phone",
+        "v": "2.0",
+        "country": "CN",
+        "timezone": "Asia/Shanghai"
+    }
     headers = {
         "apptoken": app_token,
         "User-Agent": "MiFit6.14.0 (M2007J1SC; Android 12; Density/2.75)"
     }
     try:
-        resp = requests.get(url, headers=headers, timeout=5).json()
-        items = resp.get("items", [])
-        if items:
-            # 1. 优先匹配 deviceType == 0 (手环/手表)
-            for item in items:
-                if item.get("deviceType") == 0:
-                    dev_id = item.get("deviceId") or item.get("mac")
-                    if dev_id:
-                        return str(dev_id).replace(":", "").upper()
-            # 2. 备选：按名称匹配
-            for item in items:
-                name = str(item.get("productName", "")).lower()
-                if any(k in name for k in ["band", "watch", "手环", "手表"]):
-                    dev_id = item.get("deviceId") or item.get("mac")
-                    if dev_id:
-                        return str(dev_id).replace(":", "").upper()
-    except Exception as e:
-        print(f"查询设备列表异常: {e}")
+        response = requests.get(url, params=params, headers=headers, timeout=15)
+        if response.status_code != 200:
+            print(f"查询绑定设备失败：HTTP {response.status_code}")
+            return None
+        items = response.json().get("items", [])
+        # activeStatus=0 不代表解绑，以 bindingStatus 为准。
+        candidates = {
+            normalize_device_id(item.get("deviceId"))
+            for item in items
+            if isinstance(item, dict)
+            and str(item.get("deviceType")) == "0"
+            and str(item.get("bindingStatus")) == "1"
+        }
+        candidates.discard(None)
+        if len(candidates) == 1:
+            return candidates.pop()
+        print("未找到唯一的已绑定手环/手表设备，停止提交")
+    except (requests.RequestException, ValueError, TypeError, AttributeError):
+        # 请求异常可能带账号等信息，公共日志只输出错误类别。
+        print("查询绑定设备失败：网络或响应异常")
     return None
 
 
+def normalize_device_id(device_id):
+    if not isinstance(device_id, str):
+        return None
+    normalized = device_id.replace(":", "").upper()
+    return normalized if re.fullmatch(r"[0-9A-F]{12}(?:[0-9A-F]{4})?", normalized) else None
+
+
+def verify_saved_steps(step, app_token, userid, device_id, day):
+    """只核验 Zepp 存储，不把它当作微信端的同步确认。"""
+    params = {
+        "userid": str(userid),
+        "query_type": "summary",
+        "device_type": "android_phone",
+        "from_date": day,
+        "to_date": day
+    }
+    headers = {
+        "apptoken": app_token,
+        "User-Agent": "MiFit6.14.0 (M2007J1SC; Android 12; Density/2.75)"
+    }
+    for attempt in range(3):
+        try:
+            response = requests.get(
+                "https://api-mifit-cn.huami.com/v1/data/band_data.json",
+                params=params, headers=headers, timeout=15
+            )
+            if response.status_code == 200:
+                body = response.json()
+                if body.get("message") == "success":
+                    for item in body.get("data", []):
+                        if (str(item.get("date_time"))[:10] != day
+                                or normalize_device_id(item.get("device_id")) != device_id):
+                            continue
+                        summary = item.get("summary")
+                        if isinstance(summary, str):
+                            if not summary.lstrip().startswith("{"):
+                                summary = base64.b64decode(summary)
+                            summary = json.loads(summary)
+                        if isinstance(summary, dict) and int(summary.get("stp", {}).get("ttl", -1)) == int(step):
+                            return True, f"Zepp已核验：{day} {step}步，绑定设备匹配；微信同步尚未核验"
+        except (requests.RequestException, ValueError, TypeError, AttributeError, KeyError):
+            pass
+        if attempt < 2:
+            time.sleep(2)
+    return False, "Zepp接受了提交，但未核验到日期、步数及绑定设备均匹配的记录；微信同步尚未核验"
+
+
 def post_fake_brand_data(step, app_token, userid, device_id=None):
+    target_dev_id = normalize_device_id(device_id)
+    if not target_dev_id:
+        return False, "未提供有效的绑定设备，未提交步数"
     t = get_time()
 
     # 提交日期必须用北京时间：GitHub Actions的runner是UTC时区，跨北京时间0点执行时UTC日期还是前一天，会把步数写错天
@@ -287,18 +353,21 @@ def post_fake_brand_data(step, app_token, userid, device_id=None):
         "Content-Type": "application/x-www-form-urlencoded"
     }
 
-    target_dev_id = device_id if device_id else "DA932FFFFE8816E7"
-    if device_id:
-        data_json = str(data_json).replace("DA932FFFFE8816E7", target_dev_id)
+    data_json = str(data_json).replace("DA932FFFFE8816E7", target_dev_id)
 
     data = f'userid={userid}&last_sync_data_time=1597306380&device_type=0&last_deviceid={target_dev_id}&data_json={data_json}'
 
-    response = requests.post(url, data=data, headers=head)
+    try:
+        response = requests.post(url, data=data, headers=head, timeout=15)
+    except requests.RequestException:
+        return False, "提交请求异常，结果未知；未自动重复提交"
     if response.status_code != 200:
         return False, "请求修改步数异常：%d" % response.status_code
-    response = response.json()
-    message = response["message"]
+    try:
+        response = response.json()
+    except ValueError:
+        return False, "提交响应无法解析，结果未知；未自动重复提交"
+    message = response.get("message")
     if message == "success":
-        return True, message
-    else:
-        return False, message
+        return verify_saved_steps(step, app_token, userid, target_dev_id, today)
+    return False, "Zepp未接受本次提交"

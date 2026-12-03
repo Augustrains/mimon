@@ -131,7 +131,7 @@ class MiMotionRunner:
             if self.device_id is None:
                 self.device_id = str(uuid.uuid4())
                 user_token_info["device_id"] = self.device_id
-            ok, msg = zeppHelper.check_app_token(app_token)
+            ok, msg = zeppHelper.check_app_token(app_token, self.user_id)
             if ok:
                 self.log_str += "使用加密保存的app_token\n"
                 return app_token
@@ -198,13 +198,13 @@ class MiMotionRunner:
         self.log_str += f"已设置为随机步数范围({min_step}~{max_step}) 随机值:{step}\n"
         
         user_token_info = user_tokens.get(self.user, {})
-        bound_device_id = user_token_info.get("bound_device_id")
-        if not bound_device_id and self.user_id:
-            bound_device_id = zeppHelper.get_user_device_id(app_token, self.user_id)
-            if bound_device_id:
-                user_token_info["bound_device_id"] = bound_device_id
-                user_tokens[self.user] = user_token_info
-                self.log_str += f"查找到已绑定设备ID: {bound_device_id}\n"
+        # 每次核对绑定关系，不能用过期缓存或模板设备代替。
+        bound_device_id = zeppHelper.get_user_device_id(app_token, self.user_id)
+        if not bound_device_id:
+            return "无法确认当前绑定设备，未提交步数", False
+        user_token_info["bound_device_id"] = bound_device_id
+        user_tokens[self.user] = user_token_info
+        self.log_str += "已核对当前绑定设备\n"
 
         ok, msg = zeppHelper.post_fake_brand_data(step, app_token, self.user_id, device_id=bound_device_id)
         return f"修改步数（{step}）[" + msg + "]", ok
