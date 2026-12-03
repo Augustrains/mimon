@@ -75,7 +75,8 @@ class StepSyncTests(unittest.TestCase):
     @patch.object(helper.requests, "post")
     def test_one_submission_uses_bound_device_and_verifies_daily_record(self, post, get, now):
         post.return_value = response({"message": "success"})
-        get.return_value = response({"message": "success", "data": [saved_record(encoded=True)]})
+        get.side_effect = [response({"message": "success", "data": []}),
+                           response({"message": "success", "data": [saved_record(encoded=True)]})]
         ok, message = helper.post_fake_brand_data("10000", "test-token", "test-user", DEVICE)
         self.assertTrue(ok)
         self.assertIn("微信同步尚未核验", message)
@@ -102,7 +103,7 @@ class StepSyncTests(unittest.TestCase):
                 get.return_value = response({"message": "success", "data": [record]})
                 self.assertFalse(helper.post_fake_brand_data("10000", "test-token", "test-user", DEVICE)[0])
                 post.assert_called_once()
-                self.assertEqual(get.call_count, 3)
+                self.assertEqual(get.call_count, 4)
 
     @patch.object(helper.time, "sleep")
     @patch.object(helper.requests, "get")
@@ -111,6 +112,50 @@ class StepSyncTests(unittest.TestCase):
                            response({"message": "success", "data": [saved_record()]})]
         self.assertTrue(helper.verify_saved_steps("10000", "test-token", "test-user", DEVICE, DAY)[0])
         self.assertEqual(get.call_count, 2)
+
+    @patch.object(helper, "get_beijing_time", return_value=datetime(2026, 12, 3, 20, 17))
+    @patch.object(helper.requests, "post")
+    @patch.object(helper.requests, "get")
+    def test_backup_skips_existing_matching_steps(self, get, post, now):
+        get.return_value = response({"message": "success", "data": [saved_record()]})
+        ok, message = helper.post_fake_brand_data("10000", "test-token", "test-user", DEVICE)
+        self.assertTrue(ok)
+        self.assertIn("跳过重复提交", message)
+        post.assert_not_called()
+        get.assert_called_once()
+
+    @patch.object(helper, "get_beijing_time", return_value=datetime(2026, 12, 3, 12, 17))
+    @patch.object(helper.requests, "post")
+    @patch.object(helper.requests, "get")
+    @patch.object(helper.time, "sleep")
+    def test_unknown_existing_state_does_not_submit(self, sleep, get, post, now):
+        get.return_value = response({"message": "error"}, status=500)
+        ok, message = helper.post_fake_brand_data("10000", "test-token", "test-user", DEVICE)
+        self.assertFalse(ok)
+        self.assertIn("HTTP 500", message)
+        post.assert_not_called()
+
+    @patch.object(helper.time, "sleep")
+    @patch.object(helper, "get_beijing_time", return_value=datetime(2026, 12, 3, 12, 17))
+    @patch.object(helper.requests, "post")
+    @patch.object(helper.requests, "get")
+    def test_transient_read_error_then_matching_record_skips_write(self, get, post, now, sleep):
+        get.side_effect = [response({}, status=503),
+                           response({"message": "success", "data": [saved_record()]})]
+        ok, message = helper.post_fake_brand_data("10000", "test-token", "test-user", DEVICE)
+        self.assertTrue(ok)
+        post.assert_not_called()
+        self.assertEqual(get.call_count, 2)
+
+    @patch.object(helper, "get_beijing_time", return_value=datetime(2026, 12, 3, 12, 17))
+    @patch.object(helper.requests, "post")
+    @patch.object(helper.requests, "get")
+    def test_wrong_device_record_does_not_count_as_daily_completion(self, get, post, now):
+        get.side_effect = [response({"message": "success", "data": [saved_record(device=OTHER_DEVICE)]}),
+                           response({"message": "success", "data": [saved_record()]})]
+        post.return_value = response({"message": "success"})
+        self.assertTrue(helper.post_fake_brand_data("10000", "test-token", "test-user", DEVICE)[0])
+        post.assert_called_once()
 
     @patch.object(helper.requests, "get")
     def test_token_check_queries_current_account(self, get):
